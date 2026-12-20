@@ -27,7 +27,7 @@ import time
 import html as html_utils
 from email.message import EmailMessage
 from email.utils import formataddr, make_msgid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.request import urlopen, Request
 from urllib.error import URLError
 
@@ -39,10 +39,10 @@ import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import config
 from components.terminal_data import tier_for
 from data.ai_analyst import generate_newsletter_stories
-from data.cache import get_cached, set_cached
-from data.news_selection import select_fresh_articles
+from data.news_selection import drop_sent_articles, select_fresh_articles
 from data.rss_fetcher import fetch_rss_articles
 from data.unsubscribe import make_token
 
@@ -125,46 +125,52 @@ def _fetch_dashboard_data(website_url: str, admin_token: str) -> dict | None:
 
     return None
 
-def _daily_newsletter_cache_key(today: datetime) -> str:
-    """Cache key scoped to one newsletter date so SMTP retries reuse the same stories."""
-    run_date = today
-    if run_date.tzinfo is None:
-        run_date = run_date.replace(tzinfo=timezone.utc)
-    return f"newsletter_stories_v1_{run_date.astimezone(timezone.utc).strftime('%Y_%m_%d')}"
-
-
 def _stories_from_briefing(briefing: str) -> list[dict]:
     """The dashboard's briefing bullets as headline-less stories (fallback only)."""
     lines = [line.strip().lstrip(" -*•").strip() for line in str(briefing or "").splitlines()]
     return [{"headline": "", "summary": line, "source": "", "url": ""} for line in lines if line]
 
 
-def _build_daily_stories(*, fallback_briefing: str, today: datetime | None = None) -> list[dict]:
-    """The morning briefing's stories from fresh public articles, with a same-day retry cache."""
+def _build_daily_stories(*, fallback_briefing: str, today: datetime | None = None,
+                         persist: bool = True) -> list[dict]:
+    """The morning briefing's stories, from articles published since the last email.
+
+    The stories of each email are remembered in the database (the cron's disk starts empty
+    on every run). Today's are reused by a retried run, so everyone gets the same email.
+    The last ``NEWSLETTER_MEMORY_DAYS`` days' are kept out of today's: their articles are
+    never offered again, and Claude is shown them and told not to repeat them. ``persist``
+    is False for a dry run, which must not fix the stories of the real send.
+    """
+    from data.database import get_newsletter_stories, save_newsletter_stories
+
     run_date = today or datetime.now(timezone.utc)
     if run_date.tzinfo is None:
         run_date = run_date.replace(tzinfo=timezone.utc)
     run_date = run_date.astimezone(timezone.utc)
+    send_date = run_date.date()
 
-    cache_key = _daily_newsletter_cache_key(run_date)
-    cached = get_cached(cache_key, ttl=36 * 3600)
-    if cached and cached.get("stories"):
-        logger.info("Using cached daily newsletter stories: %s", cache_key)
-        return list(cached["stories"])
+    remembered = get_newsletter_stories(send_date - timedelta(days=config.NEWSLETTER_MEMORY_DAYS))
+    todays = [story for story in remembered if story["send_date"] == send_date]
+    if todays:
+        logger.info("Reusing the %d stories already stored for %s.", len(todays), send_date)
+        return [{key: story[key] for key in ("headline", "summary", "source", "url")} for story in todays]
+    earlier = [story for story in remembered if story["send_date"] < send_date]
 
     try:
-        articles = fetch_rss_articles(max_items=80)
+        articles = drop_sent_articles(fetch_rss_articles(max_items=80), [story["url"] for story in earlier])
         selected = select_fresh_articles(
             articles,
             now=run_date,
-            max_items=24,
-            fresh_hours=36,
-            fallback_hours=72,
+            max_items=config.NEWSLETTER_MAX_ARTICLES,
+            fresh_hours=config.NEWSLETTER_FRESH_HOURS,
+            fallback_hours=config.NEWSLETTER_FALLBACK_HOURS,
+            min_items=config.NEWSLETTER_MIN_ARTICLES,
         )
-        stories = generate_newsletter_stories(selected)
-        if stories:
-            set_cached(cache_key, {"stories": stories, "article_count": len(selected)})
-        logger.info("Built %d newsletter stories from %d articles.", len(stories), len(selected))
+        stories = generate_newsletter_stories(selected, already_sent=earlier)
+        if stories and persist:
+            save_newsletter_stories(send_date, stories)
+        logger.info("Built %d newsletter stories from %d articles (%d earlier stories kept out).",
+                    len(stories), len(selected), len(earlier))
         return stories or _stories_from_briefing(fallback_briefing)
     except Exception as exc:
         logger.warning("Fresh newsletter stories failed; using dashboard briefing: %s", exc)
@@ -364,7 +370,7 @@ def main():
     change = data.get("index_change")
 
     logger.info(f"Dashboard score: {score:.1f} ({tier.get('label')})")
-    stories = _build_daily_stories(fallback_briefing=briefing)
+    stories = _build_daily_stories(fallback_briefing=briefing, persist=not args.dry_run)
 
     postal_address = os.environ.get("NEWSLETTER_POSTAL_ADDRESS", "").strip()
     if not postal_address:

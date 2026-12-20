@@ -5,6 +5,7 @@ from data.news_selection import (
     article_fingerprint,
     canonicalize_url,
     dedupe_articles,
+    drop_sent_articles,
     is_low_signal_article,
     parse_article_datetime,
     select_fresh_articles,
@@ -86,6 +87,49 @@ class NewsSelectionTests(unittest.TestCase):
         selected = select_fresh_articles(articles, now=now, max_items=5, fresh_hours=36, fallback_hours=72)
 
         self.assertEqual([article["title"] for article in selected], ["Fallback trade story"])
+
+    def test_drop_sent_articles_matches_links_without_tracking_or_trailing_slash(self):
+        articles = [
+            {"title": "Sent, with tracking", "url": "https://example.com/a/?utm_source=rss"},
+            {"title": "Not sent", "url": "https://example.com/b"},
+            {"title": "No link", "url": ""},
+        ]
+
+        kept = drop_sent_articles(articles, ["https://example.com/a", "", None])
+
+        self.assertEqual([a["title"] for a in kept], ["Not sent", "No link"])
+        self.assertEqual(drop_sent_articles(articles, []), articles)
+
+    def _dated(self, now, hours):
+        return [
+            {"title": f"Story {h}h", "url": f"https://example.com/{h}", "published": (now - timedelta(hours=h)).isoformat(),
+             "source": f"Source {h}", "source_group": f"group {h}"}
+            for h in hours
+        ]
+
+    def test_min_items_keeps_a_full_day_inside_the_fresh_window(self):
+        now = datetime(2026, 6, 7, 12, 0, tzinfo=timezone.utc)
+        articles = self._dated(now, [1, 2, 3, 40, 50])
+
+        selected = select_fresh_articles(articles, now=now, max_items=10, fresh_hours=30, fallback_hours=72, min_items=3)
+
+        self.assertEqual([a["title"] for a in selected], ["Story 1h", "Story 2h", "Story 3h"])
+
+    def test_min_items_tops_up_a_thin_day_newest_first(self):
+        now = datetime(2026, 6, 7, 12, 0, tzinfo=timezone.utc)
+        articles = self._dated(now, [60, 2, 40, 50, 80])
+
+        selected = select_fresh_articles(articles, now=now, max_items=10, fresh_hours=30, fallback_hours=72, min_items=3)
+
+        self.assertEqual([a["title"] for a in selected], ["Story 2h", "Story 40h", "Story 50h"])
+
+    def test_without_min_items_older_articles_fill_to_max_items(self):
+        now = datetime(2026, 6, 7, 12, 0, tzinfo=timezone.utc)
+        articles = self._dated(now, [2, 40, 50, 60, 80])
+
+        selected = select_fresh_articles(articles, now=now, max_items=3, fresh_hours=30, fallback_hours=72)
+
+        self.assertEqual([a["title"] for a in selected], ["Story 2h", "Story 40h", "Story 50h"])
 
     def test_low_signal_weather_and_disaster_items_are_excluded(self):
         now = datetime(2026, 6, 7, 12, 0, tzinfo=timezone.utc)

@@ -105,6 +105,15 @@ def dedupe_articles(articles: list[dict]) -> list[dict]:
     return unique
 
 
+def drop_sent_articles(articles: list[dict], sent_urls) -> list[dict]:
+    """Leave out articles whose link was already sent (tracking parameters ignored)."""
+    sent = {canonicalize_url(str(url)) for url in sent_urls if url}
+    sent.discard("")
+    if not sent:
+        return list(articles)
+    return [a for a in articles if canonicalize_url(str(a.get("url", ""))) not in sent]
+
+
 def select_fresh_articles(
     articles: list[dict],
     *,
@@ -114,8 +123,15 @@ def select_fresh_articles(
     fallback_hours: int = 72,
     per_source_limit: int = 4,
     per_group_limit: int = 10,
+    min_items: int | None = None,
 ) -> list[dict]:
-    """Select recent articles with source and group diversity caps."""
+    """Select recent articles with source and group diversity caps.
+
+    Articles inside ``fresh_hours`` come first, newest first, up to ``max_items``. Older
+    ones (up to ``fallback_hours``) only fill a shortfall: up to ``max_items`` by default,
+    or only up to ``min_items`` when it is given, so a normal day stays inside the fresh
+    window and a thin day still has something to choose from.
+    """
     reference = now or datetime.now(timezone.utc)
     if reference.tzinfo is None:
         reference = reference.replace(tzinfo=timezone.utc)
@@ -137,24 +153,24 @@ def select_fresh_articles(
         elif fresh_hours < age_hours <= fallback_hours:
             fallback.append((published_at, enriched))
 
-    ranked = sorted(fresh, key=lambda item: item[0], reverse=True)
-    if len(ranked) < max_items:
-        ranked.extend(sorted(fallback, key=lambda item: item[0], reverse=True))
-
     selected: list[dict] = []
     source_counts: dict[str, int] = {}
     group_counts: dict[str, int] = {}
-    for _published_at, article in ranked:
-        source = str(article.get("source", "Unknown"))
-        group = str(article.get("source_group", "unknown"))
-        if source_counts.get(source, 0) >= per_source_limit:
-            continue
-        if group_counts.get(group, 0) >= per_group_limit:
-            continue
-        selected.append(article)
-        source_counts[source] = source_counts.get(source, 0) + 1
-        group_counts[group] = group_counts.get(group, 0) + 1
-        if len(selected) >= max_items:
-            break
 
+    def take(candidates: list[tuple[datetime, dict]], limit: int) -> None:
+        for _published_at, article in sorted(candidates, key=lambda item: item[0], reverse=True):
+            if len(selected) >= limit:
+                break
+            source = str(article.get("source", "Unknown"))
+            group = str(article.get("source_group", "unknown"))
+            if source_counts.get(source, 0) >= per_source_limit:
+                continue
+            if group_counts.get(group, 0) >= per_group_limit:
+                continue
+            selected.append(article)
+            source_counts[source] = source_counts.get(source, 0) + 1
+            group_counts[group] = group_counts.get(group, 0) + 1
+
+    take(fresh, max_items)
+    take(fallback, max_items if min_items is None else min(min_items, max_items))
     return selected
