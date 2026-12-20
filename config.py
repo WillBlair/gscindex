@@ -53,6 +53,17 @@ NEWS_BRIEFING_MAX_ALERTS: int = 15 # top alerts (severity, then recency) the dai
 # Shared disk cache key for RSS/AI news payload (alerts, briefing, report).
 NEWS_BRIEFING_CACHE_KEY: str = "newsapi_briefing_v19"
 
+# Daily email (scripts/send_newsletter.py). It runs once a day, so its articles are the ones
+# published since yesterday's email: one day plus slack for a late run or a late feed. Older
+# articles only top a thin day (weekends) up to NEWSLETTER_MIN_ARTICLES.
+NEWSLETTER_FRESH_HOURS: int = 30
+NEWSLETTER_FALLBACK_HOURS: int = 72
+NEWSLETTER_MIN_ARTICLES: int = 8   # candidates Claude should have to choose from
+NEWSLETTER_MAX_ARTICLES: int = 24  # candidates Claude reads at most
+# Stories sent in the last this-many days are remembered (newsletter_stories table): their
+# articles are never offered again, and Claude is shown them and told not to repeat them.
+NEWSLETTER_MEMORY_DAYS: int = 7
+
 # FRED inverse/direct scoring uses a trailing window (not full 5yr history).
 # Avoids COVID-era spikes from pinning "normal" prices in the middle of the scale.
 FRED_SCORE_LOOKBACK_DAYS: int = int(os.environ.get("FRED_SCORE_LOOKBACK_DAYS", "730"))

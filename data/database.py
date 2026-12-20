@@ -138,6 +138,17 @@ def init_db():
                     )
                 """)
                 cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS newsletter_stories (
+                        send_date DATE NOT NULL,
+                        position INTEGER NOT NULL,
+                        headline TEXT NOT NULL,
+                        summary TEXT NOT NULL,
+                        source TEXT,
+                        url TEXT,
+                        PRIMARY KEY (send_date, position)
+                    )
+                """)
+                cursor.execute("""
                     CREATE TABLE IF NOT EXISTS disruption_events (
                         id TEXT PRIMARY KEY,
                         title TEXT,
@@ -202,6 +213,17 @@ def init_db():
                         email TEXT NOT NULL,
                         sent_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                         PRIMARY KEY (send_date, email)
+                    )
+                """)
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS newsletter_stories (
+                        send_date DATE NOT NULL,
+                        position INTEGER NOT NULL,
+                        headline TEXT NOT NULL,
+                        summary TEXT NOT NULL,
+                        source TEXT,
+                        url TEXT,
+                        PRIMARY KEY (send_date, position)
                     )
                 """)
                 cursor.execute("""
@@ -632,6 +654,72 @@ def record_newsletter_send(send_date: date, email: str) -> None:
             )
     except Exception as e:
         logger.warning("Failed to record newsletter send: %s", e)
+    finally:
+        conn.close()
+
+
+def get_newsletter_stories(since: date) -> list[dict]:
+    """Stories the daily email carried on or after ``since``, oldest first.
+
+    Each is ``{"send_date", "headline", "summary", "source", "url"}``. A failed read returns
+    an empty list: the email still goes out, without its memory of earlier days.
+    """
+    conn = get_connection()
+    if not conn:
+        return []
+    ph = "%s" if get_db_type() == "postgres" else "?"
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT send_date, headline, summary, source, url FROM newsletter_stories "
+            f"WHERE send_date >= {ph} ORDER BY send_date, position",
+            (since.isoformat(),),
+        )
+        return [
+            {"send_date": _day(row[0]), "headline": row[1] or "", "summary": row[2] or "",
+             "source": row[3] or "", "url": row[4] or ""}
+            for row in cursor.fetchall()
+        ]
+    except Exception as e:
+        logger.warning("Failed to read newsletter stories: %s", e)
+        return []
+    finally:
+        conn.close()
+
+
+def save_newsletter_stories(send_date: date, stories: list[dict]) -> None:
+    """Remember the stories of one day's email.
+
+    The first save for a date wins, so a retried run keeps the stories that some
+    subscribers already received.
+    """
+    rows = [
+        (send_date.isoformat(), position, str(story.get("headline") or ""),
+         str(story.get("summary") or ""), str(story.get("source") or ""), str(story.get("url") or ""))
+        for position, story in enumerate(stories or [], start=1)
+    ]
+    if not rows:
+        return
+    conn = get_connection()
+    if not conn:
+        return
+    ph = "%s" if get_db_type() == "postgres" else "?"
+    try:
+        with conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                f"SELECT 1 FROM newsletter_stories WHERE send_date = {ph} LIMIT 1",
+                (send_date.isoformat(),),
+            )
+            if cursor.fetchone():
+                return
+            cursor.executemany(
+                "INSERT INTO newsletter_stories (send_date, position, headline, summary, source, url) "
+                f"VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}) ON CONFLICT (send_date, position) DO NOTHING",
+                rows,
+            )
+    except Exception as e:
+        logger.warning("Failed to save newsletter stories: %s", e)
     finally:
         conn.close()
 

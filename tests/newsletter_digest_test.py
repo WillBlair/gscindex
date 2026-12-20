@@ -1,7 +1,8 @@
 import os
 import sys
+import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from unittest.mock import patch
 from urllib.error import URLError
 
@@ -74,18 +75,163 @@ class NewsletterDigestTests(unittest.TestCase):
         self.assertIn("Example: https://example.com/a", text)
         self.assertIn("Unsubscribe: https://u", text)
 
-    def test_build_stories_uses_today_cache(self):
-        cached = {"stories": STORIES}
-        with patch.object(newsletter, "get_cached", lambda key, ttl: cached):
-            result = newsletter._build_daily_stories(fallback_briefing="fallback",
-                                                     today=datetime(2026, 6, 7, tzinfo=timezone.utc))
+    # ------------------------------------------------------------------ no repeats
+
+    NOW = datetime(2026, 12, 19, 15, 1, tzinfo=timezone.utc)
+    # The pair of emails that repeated: the Loadstar article led on Dec 18 and again on Dec 19.
+    SENT_DEC_18 = {
+        "send_date": date(2026, 12, 18), "headline": "Asia-Europe spot rates jump 15% in a week",
+        "summary": "Drewry's World Container Index rose 15% week on week.", "source": "The Loadstar",
+        "url": "https://theloadstar.com/ocean-carriers-pile-on-rate-hikes-and-surcharges-as-bookings-accelerate/",
+    }
+
+    def _feed(self):
+        """Dec 19's feed: the article sent on Dec 18 (published 27 hours ago) and one new one."""
+        return [
+            {"title": "Ocean carriers pile on rate hikes and surcharges as bookings accelerate",
+             "description": "Drewry's WCI rose 15%.", "source": "The Loadstar", "source_group": "ports_shipping",
+             "url": self.SENT_DEC_18["url"] + "?utm_source=rss",
+             "published": (self.NOW - timedelta(hours=27)).isoformat()},
+            {"title": "Hormuz war insurance costs rise after latest wave of attacks",
+             "description": "War risk cover is rising.", "source": "gCaptain", "source_group": "ports_shipping",
+             "url": "https://gcaptain.com/hormuz-war-insurance-costs-rise-after-latest-wave-of-attacks/",
+             "published": (self.NOW - timedelta(hours=5)).isoformat()},
+        ]
+
+    def _build(self, remembered, *, feed=None, persist=True, claude=None):
+        """Run _build_daily_stories on NOW. Returns (stories, articles offered, kwargs, saves)."""
+        offered, kwargs, saves = [], {}, []
+
+        def generate(articles, **kw):
+            offered.extend(articles)
+            kwargs.update(kw)
+            return claude(articles) if claude else STORIES[:2]
+
+        with (
+            patch("data.database.get_newsletter_stories", lambda since: list(remembered)),
+            patch("data.database.save_newsletter_stories", lambda day, stories: saves.append((day, stories))),
+            patch.object(newsletter, "fetch_rss_articles", lambda max_items: feed if feed is not None else self._feed()),
+            patch.object(newsletter, "generate_newsletter_stories", generate),
+        ):
+            stories = newsletter._build_daily_stories(fallback_briefing="fallback", today=self.NOW,
+                                                      persist=persist)
+        return stories, offered, kwargs, saves
+
+    def test_an_article_sent_yesterday_is_not_offered_again(self):
+        stories, offered, kwargs, saves = self._build([self.SENT_DEC_18])
+        self.assertEqual([a["source"] for a in offered], ["gCaptain"])
+        self.assertEqual(kwargs["already_sent"], [self.SENT_DEC_18])
+        self.assertEqual(saves, [(date(2026, 12, 19), stories)])
+
+    def test_without_a_memory_the_same_article_would_be_offered(self):
+        # Guards the test above: with nothing remembered the Dec 18 article is a candidate.
+        _, offered, kwargs, _ = self._build([])
+        self.assertEqual(sorted(a["source"] for a in offered), ["The Loadstar", "gCaptain"])
+        self.assertEqual(kwargs["already_sent"], [])
+
+    def test_a_retried_run_reuses_the_stories_stored_for_today(self):
+        todays = [dict(story, send_date=date(2026, 12, 19)) for story in STORIES]
+
+        def no_fetch(max_items):
+            raise AssertionError("a retried run must not build new stories")
+
+        with (
+            patch("data.database.get_newsletter_stories", lambda since: [self.SENT_DEC_18, *todays]),
+            patch("data.database.save_newsletter_stories", no_fetch),
+            patch.object(newsletter, "fetch_rss_articles", no_fetch),
+        ):
+            result = newsletter._build_daily_stories(fallback_briefing="fallback", today=self.NOW)
         self.assertEqual(result, STORIES)
+
+    def test_memory_reaches_back_the_configured_days(self):
+        asked = []
+        with (
+            patch("data.database.get_newsletter_stories", lambda since: asked.append(since) or []),
+            patch("data.database.save_newsletter_stories", lambda day, stories: None),
+            patch.object(newsletter, "fetch_rss_articles", lambda max_items: []),
+        ):
+            newsletter._build_daily_stories(fallback_briefing="", today=self.NOW)
+        self.assertEqual(asked, [date(2026, 12, 19) - timedelta(days=newsletter.config.NEWSLETTER_MEMORY_DAYS)])
+
+    def test_a_dry_run_does_not_store_the_stories(self):
+        stories, _, _, saves = self._build([], persist=False)
+        self.assertEqual(stories, STORIES[:2])
+        self.assertEqual(saves, [])
+
+    def test_a_normal_day_reads_only_articles_since_the_last_email(self):
+        feed = [{"title": f"Story {i}", "description": "", "source": f"S{i}", "source_group": "g",
+                 "url": f"https://example.com/new-{i}", "published": (self.NOW - timedelta(hours=i + 1)).isoformat()}
+                for i in range(newsletter.config.NEWSLETTER_MIN_ARTICLES)]
+        feed.append({"title": "Two days old", "description": "", "source": "Old", "source_group": "g",
+                     "url": "https://example.com/old", "published": (self.NOW - timedelta(hours=50)).isoformat()})
+        _, offered, _, _ = self._build([], feed=feed)
+        self.assertNotIn("Old", [a["source"] for a in offered])
+        self.assertEqual(len(offered), newsletter.config.NEWSLETTER_MIN_ARTICLES)
+
+    def test_a_thin_day_is_topped_up_with_older_unsent_articles(self):
+        feed = [
+            {"title": "New today", "description": "", "source": "A", "source_group": "g",
+             "url": "https://example.com/new", "published": (self.NOW - timedelta(hours=3)).isoformat()},
+            {"title": "Two days old, never sent", "description": "", "source": "B", "source_group": "g",
+             "url": "https://example.com/unsent", "published": (self.NOW - timedelta(hours=50)).isoformat()},
+            {"title": "Two days old, sent", "description": "", "source": "C", "source_group": "g",
+             "url": self.SENT_DEC_18["url"], "published": (self.NOW - timedelta(hours=50)).isoformat()},
+            {"title": "Four days old", "description": "", "source": "D", "source_group": "g",
+             "url": "https://example.com/stale", "published": (self.NOW - timedelta(hours=96)).isoformat()},
+        ]
+        _, offered, _, _ = self._build([self.SENT_DEC_18], feed=feed)
+        self.assertEqual([a["title"] for a in offered], ["New today", "Two days old, never sent"])
+
+    def test_prompt_shows_claude_the_earlier_stories_and_forbids_repeats(self):
+        seen = []
+        reply = {"stories": [{"article_id": 0, "headline": "H", "summary": "S."}]}
+        with (
+            patch("data.llm.is_configured", lambda: True),
+            patch("data.llm.complete_json", lambda prompt, **k: seen.append(prompt) or reply),
+        ):
+            generate_newsletter_stories(ARTICLES, already_sent=[self.SENT_DEC_18])
+            generate_newsletter_stories(ARTICLES)
+        with_memory, without = seen
+        self.assertIn('<sent date="2026-12-18">Asia-Europe spot rates jump 15% in a week', with_memory)
+        self.assertIn("Never send one of them", with_memory)
+        self.assertIn("same event or the same data release", with_memory)
+        self.assertNotIn("already_sent", without)
+        self.assertNotIn("{", without.split("<article")[0])
+        for prompt in seen:
+            self.assertIn("One story per event", prompt)
+            self.assertIn("Do not mention the index or any score", prompt)
+
+    def test_stories_are_stored_and_read_back_and_the_first_save_wins(self):
+        from data import database
+
+        with tempfile.TemporaryDirectory() as folder:
+            with (
+                patch.object(database, "_resolve_db_config", lambda: ("sqlite", None)),
+                patch.object(database, "SQLITE_PATH", os.path.join(folder, "news.db")),
+            ):
+                database.init_db()
+                database.save_newsletter_stories(date(2026, 12, 18), STORIES)
+                database.save_newsletter_stories(date(2026, 12, 18), STORIES[:1])  # a retry: ignored
+                database.save_newsletter_stories(date(2026, 12, 19), STORIES[1:2])
+                database.save_newsletter_stories(date(2026, 12, 20), [])
+                both = database.get_newsletter_stories(date(2026, 12, 12))
+                latest = database.get_newsletter_stories(date(2026, 12, 19))
+        self.assertEqual([(s["send_date"], s["headline"]) for s in both], [
+            (date(2026, 12, 18), "Antwerp dockers strike for two days"),
+            (date(2026, 12, 18), "Carrier adds $500 surcharge"),
+            (date(2026, 12, 18), "Third story"),
+            (date(2026, 12, 19), "Carrier adds $500 surcharge"),
+        ])
+        self.assertEqual(both[0]["url"], "https://example.com/a")
+        self.assertEqual(both[0]["source"], "Example")
+        self.assertEqual([s["send_date"] for s in latest], [date(2026, 12, 19)])
 
     def test_build_stories_falls_back_to_the_dashboard_briefing(self):
         def offline(max_items):
             raise URLError("offline")
         with (
-            patch.object(newsletter, "get_cached", lambda key, ttl: None),
+            patch("data.database.get_newsletter_stories", lambda since: []),
+            patch("data.database.save_newsletter_stories", lambda day, stories: self.fail("nothing to store")),
             patch.object(newsletter, "fetch_rss_articles", offline),
         ):
             result = newsletter._build_daily_stories(fallback_briefing="• One\n• Two",
@@ -126,7 +272,9 @@ class NewsletterDigestTests(unittest.TestCase):
 
     def _run_main(self, data):
         sent = []
-        env = {"WEBSITE_URL": "https://gscindex.com", "RECIPIENT_EMAIL": "", "NEWSLETTER_POSTAL_ADDRESS": "1 Main St"}
+        # NEWSLETTER_SECRET signs the unsubscribe link; set here so the test needs no local .env.
+        env = {"WEBSITE_URL": "https://gscindex.com", "RECIPIENT_EMAIL": "", "NEWSLETTER_POSTAL_ADDRESS": "1 Main St",
+               "NEWSLETTER_SECRET": "test-secret"}
         with (
             patch.object(sys, "argv", ["send_newsletter.py", "--dry-run"]),
             patch.dict(os.environ, env),
