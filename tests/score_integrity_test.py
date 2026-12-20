@@ -161,6 +161,76 @@ class GscpiParsingTests(unittest.TestCase):
         self.assertEqual(series.loc["2026-08-31"], 1.20)
         self.assertEqual(series.loc["2026-07-31"], 0.93)
 
+    # The layout the NY Fed switched to in December 2026: vintage headers as M/D/YYYY and
+    # row labels with a two-digit year. Lines copied from the published file.
+    CSV_DEC_2026 = (
+        "Date,9/1/2026,10/1/2026,11/1/2026,12/1/2026\n"
+        "30-Sep-97,-0.044131206,-0.567556727,-0.570421708,-0.570421708\n"
+        "31-Aug-26,1.062404672,1.198477531,1.271031151,1.254799423\n"
+        "30-Sep-26,#N/A,1.283844409,1.361180446,1.344682521\n"
+        "31-Oct-26,#N/A,#N/A,1.261911181,1.242328129\n"
+        "30-Nov-26,#N/A,#N/A,#N/A,1.078670907\n"
+    )
+
+    def _fetch(self, csv_text, stale=None, download_error=None):
+        from data import gscpi_client
+
+        def cached(key, ttl):
+            return stale if ttl == gscpi_client._STALE_FALLBACK_TTL else None
+
+        response = mock.Mock(content=csv_text.encode(), raise_for_status=lambda: None)
+        with mock.patch.object(gscpi_client, "get_cached", side_effect=cached), \
+             mock.patch.object(gscpi_client, "set_cached") as set_cached, \
+             mock.patch.object(gscpi_client.requests, "get", return_value=response,
+                               side_effect=download_error):
+            try:
+                return gscpi_client.fetch_gscpi_series()
+            finally:
+                self.cached_writes = set_cached.call_count
+
+    def test_slash_dated_vintages_and_two_digit_year_rows_parse(self):
+        series = self._fetch(self.CSV_DEC_2026)
+        self.assertEqual(len(series), 5)
+        self.assertEqual(series.index[-1], pd.Timestamp("2026-11-30"))
+        self.assertAlmostEqual(series.loc["2026-11-30"], 1.078670907)
+        # Each month reads its newest vintage (the right-most column), not an older one.
+        self.assertAlmostEqual(series.loc["2026-10-31"], 1.242328129)
+        self.assertAlmostEqual(series.loc["2026-08-31"], 1.254799423)
+        # A two-digit year is 1997, never 2097.
+        self.assertEqual(series.index[0], pd.Timestamp("1997-09-30"))
+
+    def test_vintages_sort_by_date_not_by_text(self):
+        # As text "10/1/2026" sorts before "9/1/2026"; the October vintage is the newer one.
+        csv_text = "Date,10/1/2026,9/1/2026\n31-Aug-26,1.27,1.19\n"
+        self.assertEqual(self._fetch(csv_text).loc["2026-08-31"], 1.27)
+
+    def test_unknown_layout_raises_and_never_scores(self):
+        for csv_text in (
+            "Date,2026-11,2026-12\n31-Oct-26,1.26,1.24\n",       # unknown vintage headers
+            "Date,11/1/2026,12/1/2026\n2026-10-31,1.26,1.24\n",  # unknown row labels
+            "Date,11/1/2026,12/1/2026\n",                        # no rows
+        ):
+            with self.assertRaises(ValueError):
+                self._fetch(csv_text)
+
+    STALE = {"dates": ["2026-10-31"], "values": [1.26]}
+
+    def test_unreadable_file_raises_even_with_a_stale_copy(self):
+        # December 2026: the stale copy hid a new layout for a week. A file that arrives but
+        # cannot be read must fail the provider so the category is flagged at once.
+        for csv_text in ("Date,2026-12\n31-Oct-26,1.24\n", "<html><body>Service unavailable</body></html>"):
+            with self.assertRaises(ValueError):
+                self._fetch(csv_text, stale=self.STALE)
+            self.assertEqual(self.cached_writes, 0)
+
+    def test_failed_download_serves_the_stale_copy(self):
+        import requests
+
+        series = self._fetch("", stale=self.STALE, download_error=requests.ConnectionError("down"))
+        self.assertEqual(series.loc["2026-10-31"], 1.26)
+        with self.assertRaises(requests.ConnectionError):
+            self._fetch("", stale=None, download_error=requests.ConnectionError("down"))
+
 
 class NewsRelevanceTests(unittest.TestCase):
     def test_hobby_and_collectible_stories_are_irrelevant(self):
