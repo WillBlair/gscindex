@@ -56,6 +56,8 @@ PORT                      # Server port (default 10000)
 
 `config.HISTORY_*` (not `HISTORY_DAYS`, the dashboard's 90-day window) configure the history page: `HISTORY_START_DATE` (2019-01-11, the first day with all eight categories), `HISTORY_BACKFILL_END_DATE` and `HISTORY_BACKFILL_MONTH` (what the page says about the backfill), `HISTORY_LIVE_FROM_DATE` (the chart's rule where live recording starts), `HISTORY_CHANGE_DAYS`, `HISTORY_CACHE_KEY`, `HISTORY_CACHE_MAX_AGE_SECONDS`, `HISTORY_SIGNUP_RATE_LIMIT`, the page title and description, and `HISTORY_EPISODES` (six research episodes with sourced text; the wording is Will's to approve). `SITEMAP_PATHS` has four paths (`/`, `/docs`, `/report`, `/history`). `/history` has its own share title and description in `api/share.py`.
 
+Daily email constants in `config.py` (not environment variables): `NEWSLETTER_FRESH_HOURS` (30), `NEWSLETTER_FALLBACK_HOURS` (72), `NEWSLETTER_MIN_ARTICLES` (8), `NEWSLETTER_MAX_ARTICLES` (24), `NEWSLETTER_MEMORY_DAYS` (7).
+
 Other tunables read from the environment in `config.py`: `NEWS_WEB_SEARCH_MAX_USES` (8), `PORT_WEB_SEARCH_MAX_USES` (25), `REGISTER_WEB_SEARCH_MAX_USES` (8), `FRED_SCORE_LOOKBACK_DAYS` (730; used only by the old percentile helpers in `fred_client.py`, which no provider calls).
 
 ## Project Structure
@@ -81,7 +83,7 @@ data/
   register.py             # Claude disruption register (shadow mode, stored as geo_register)
   port_analyst.py         # Claude per-port summaries + disruption penalties (map only)
   portwatch.py            # IMF PortWatch chokepoint transits: corridor ratios, chokepoint_score, traffic pane
-  gscpi_client.py         # NY Fed GSCPI CSV loader (6h cache, 60-day stale fallback)
+  gscpi_client.py         # NY Fed GSCPI CSV loader (6h cache; a failed download reuses a copy up to 60 days old, an unreadable file raises)
   rss_fetcher.py          # Shared 5-minute RSS snapshot (4 feeds at a time)
   news_sources.py         # 17 RSS feeds
   news_selection.py       # Low-signal filtering, dedupe, newsletter article selection
@@ -338,7 +340,7 @@ The aggregator adds `score`, `tier`, and for failures `is_fallback`, `stored_on`
 
 Input keys are canonical across config, anchors, readings and metadata: `gscpi`, `chokepoint_flow`, `brent`, `ulsd`, `ttf`, `ttf_monthly`, `tariff_burden`, `tpu`, `gpr`, `geo_register`, `tsifrght`, `rail_volume`, `prices_paid`, `copper`, `aluminum`, `copper_monthly`, `aluminum_monthly`, `hazards`, `mississippi`. Sector inputs: `boj_memory`, `boj_logic`, `fab_util_3344` (Semis); `aero_caputl`, `aero_inv_ship`, `ppi_ti_mill`, `ppi_ni_mill`, `ppi_ti_forge`, `ppi_nonferrous_forge`, `ppi_steel_invest_cast` (Aero).
 
-**Supply chain**: latest GSCPI month, anchored (lower better; baseline 1998–2019; worst 2021-12). BDRY (double-counts the Baltic Dry Index inside GSCPI) and WEI are hover context only.
+**Supply chain**: latest GSCPI month, anchored (lower better; baseline 1998–2019; worst 2021-12). BDRY (double-counts the Baltic Dry Index inside GSCPI) and WEI are hover context only. The NY Fed file is a vintage matrix (rows are data months, columns are releases; each month reads its newest release). `gscpi_client` accepts only the date formats the file has used: column headers `Jan-22`, Excel serials or `1/1/2022`, row labels `30-Sep-1997` or `30-Sep-97` (`_VINTAGE_FORMATS`, `_ROW_DATE_FORMATS`).
 
 **Chokepoints**: PortWatch `Daily_Chokepoints_Data`. Per corridor, ratio = 7-day mean of daily transits / mean for the same calendar month over 2022-01..2023-10 (`SCORE_ANCHORS["chokepoint_baseline"]`). Red Sea = the worse of Bab el-Mandeb and Suez. Cape of Good Hope is context only. `Score = 100 − CHOKEPOINT_SEVERITY×100 × Σ(tonnage weight × (1 − min(ratio / CHOKEPOINT_DEADBAND, 1)))`, clipped (severity 3, deadband 0.90). Weights in `SCORE_ANCHORS["chokepoint_weights"]` (Malacca .26 … Panama .03). Credit "Sources: UN Global Platform; IMF PortWatch" wherever its data appears (`chokepoints.CREDIT`).
 
@@ -424,7 +426,7 @@ reconstruct_dashboard_state(data)    # Rebuilds Pandas types from JSON
 |------|-----|-----|
 | RSS article snapshot | `rss_articles_bounded_v1` | 5 min |
 | FRED series | `fred_<ID>_<days>d` / `fred_full_<ID>_v1` | 1 hour |
-| NY Fed GSCPI | `nyfed_gscpi_monthly_v3` | 6 hours (stale copy reused up to 60 days if the CSV fetch fails) |
+| NY Fed GSCPI | `nyfed_gscpi_monthly_v3` | 6 hours (stale copy reused up to 60 days if the download fails; a file that downloads but cannot be read raises instead) |
 | PortWatch daily chokepoints | `portwatch_daily_v1` | 6 hours |
 | PortWatch traffic pane | `portwatch_chokepoints_v1` | 6 hours (stale copy up to 3 days) |
 | DTS customs deposits | `dts_customs_v1` | 12 hours |
@@ -632,6 +634,8 @@ Security headers on every response: `X-Content-Type-Options: nosniff`, `Referrer
 
 The newsletter (`scripts/send_newsletter.py`) uses `composite_index` from `/api/v1/newsletter-data` (or `snapshot_composite` of the local disk cache) and sends nothing when there is no composite. The email is the news briefing only, in the Terminal colors: the stories, a "See today's index" button to the dashboard and a "Forwarded this? Sign up free" footer (`utm_source=forward`). The index, categories and chokepoints stay on the dashboard (Will's call, 2026-11-07). The subject is the lead headline plus the index and its change (`email_subject`); the preview text is the next two headlines.
 
+The email must not repeat itself (`_build_daily_stories`). It runs once a day and reads the articles published in the last `NEWSLETTER_FRESH_HOURS` (30: a day plus slack); older ones, up to `NEWSLETTER_FALLBACK_HOURS` (72), only top a thin day up to `NEWSLETTER_MIN_ARTICLES` (8) candidates. The stories it sends are stored in `newsletter_stories`, because the cron's disk is empty on every run: an article whose link was sent in the last `NEWSLETTER_MEMORY_DAYS` (7) is never offered to Claude again (`news_selection.drop_sent_articles`, tracking parameters ignored), and those stories are shown to Claude as `already_sent`. A retried run on the same UTC day reuses the stored stories. `--dry-run` stores nothing. Before this (to 2026-12-20) the window was 72 hours with no memory, and 8 of 29 emails repeated a story from the day before, mostly at weekends.
+
 ---
 
 ## Database (data/database.py)
@@ -644,6 +648,7 @@ Tables:
 - `daily_category_scores` (date, category, score). The real measurement history behind trend charts and the stored-score fallback, written at most hourly via `record_daily_scores()`, fallback values excluded. Holds the sector categories too, and the shadow `geo_register` key. Old `RETIRED_CATEGORIES` rows stay untouched and are never read
 - `dashboard_snapshot` (id=1, payload, updated_at). Cold-start layer, written at most hourly
 - `newsletter_sends` (send_date, email). Stops a retried cron run from emailing someone twice
+- `newsletter_stories` (send_date, position, headline, summary, source, url). The stories each daily email carried. A retried run reuses the day's stories (the first save for a date wins), and the last `NEWSLETTER_MEMORY_DAYS` days keep an article from being sent twice
 - `disruption_events` (id, title, region, corridors, severity, trade_share_pct, trade_share_basis, opened, updated, closed, evidence, rationale). The Claude register
 - `gauge_readings` (date, gauge, value). Kaub (Rhine) levels collected for later study
 
@@ -666,7 +671,7 @@ Call types:
 - `generate_full_report()`: daily Markdown report for `/report` (up to 50 articles). Skipped after a failed scoring call
 - `generate_port_summaries()`: summary + `disruption_penalty` (0–50) for all 37 ports, from up to 100 RSS articles plus up to 25 web searches (`PORT_WEB_SEARCH_MAX_USES`). Map only
 - `run_register_cycle()`: daily disruption register with web search (`REGISTER_WEB_SEARCH_MAX_USES` 8). Score = 100 − min(100, 0.3 × Σ(severity × trade share %)) over open events, stored as `geo_register`, weight `GEO_REGISTER_WEIGHT` = 0 (shadow) until Will turns it on. No key → the stored open events are rescored, never changed
-- `generate_newsletter_stories()`: newsletter cron, up to 4 stories (headline, two-sentence summary) from fresh RSS articles via `complete_json`. Claude names an article id; the link and source come from that article, never from Claude. The prompt keeps Claude off the index entirely (the news never feeds it). Falls back to the feed's own titles
+- `generate_newsletter_stories()`: newsletter cron, up to 4 stories (headline, two-sentence summary) from RSS articles published since the last email, via `complete_json`. Claude names an article id; the link and source come from that article, never from Claude. The prompt keeps Claude off the index entirely (the news never feeds it), asks for one story per event, and, given `already_sent` (the stories of the last `NEWSLETTER_MEMORY_DAYS` days' emails), tells Claude not to repeat them unless an article reports a real new development; it may then return fewer than 4. Falls back to the feed's own titles
 
 The daily score explanation (`generate_score_explanation`, `score_explanation`) was removed.
 
@@ -729,6 +734,8 @@ All tunable values live in `config.py`; generated anchors live in `data/score_an
 - **Weights not summing to 1.0** — engine raises `ValueError`; `config.py` raises at import for a bad sector. Renormalize explicitly on exclusion, never inside the engine.
 - **Returning a neutral constant** — a provider with no usable input must raise `RuntimeError`. The old 50/85 fallbacks and `DEFAULT_FALLBACK_SCORES` are gone; don't bring them back.
 - **Empty or reshaped 200 responses** — a renamed column, missing sheet or empty feature list must make the input missing, never score 0 or 100.
+- **NY Fed file layout** — the GSCPI file changes its date formats without notice (December 2026: headers became `1/1/2022`, row labels `30-Nov-26`). An unknown format must fail the parse, never be guessed, and a file that downloads but cannot be read must raise, never be answered from the 60-day stale copy (that copy is for failed downloads only). In December 2026 the stale copy hid the new layout for about a week: the November reading went unread, a Render maintenance restart on Dec 12 emptied the disk cache, and from Dec 13 the category showed its stored fallback and the public history had blank days. When supply_chain is on a fallback, check the log for `GSCPI: skipping unparseable` and add the new format to `_VINTAGE_FORMATS` / `_ROW_DATE_FORMATS` with a test.
+- **Newsletter repeats** — the daily email's candidates must stay inside the window since the last email and exclude every link in `newsletter_stories`. Do not widen `NEWSLETTER_FRESH_HOURS` toward the old 72 hours or drop the memory read; either brings back day-after repeats.
 - **Monthly dates** — FRED dates months on the 1st. Measure age from `period_end()`, or August data looks a month older than it is.
 - **Anchors are frozen** — don't rerun `compute_anchors.py` and commit casually; it changes every historical score. Re-anchoring is a deliberate, versioned methodology change.
 - **Missing anchor** — `get_anchor()` must raise `RuntimeError("no anchor for <key>")` at fetch time, never `KeyError` at import.
