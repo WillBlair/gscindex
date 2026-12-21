@@ -9,7 +9,14 @@
       "Bash(git status)",
       "Bash(git diff *)",
       "Bash(git log *)",
-      "Bash(git push *)"
+      "Bash(git push *)",
+      "mcp__Render__list_logs",
+      "mcp__Render__list_deploys",
+      "mcp__Render__get_deploy",
+      "mcp__Render__get_service",
+      "mcp__Render__list_services",
+      "mcp__Render__list_events",
+      "mcp__Neon__list_projects"
     ],
     "deny": [
       "Bash(rm -rf *)",
