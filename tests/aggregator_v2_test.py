@@ -73,9 +73,11 @@ _REAL_REFRESH = long_history.refresh_if_due
 
 
 @pytest.fixture
-def harness(monkeypatch):
+def harness(monkeypatch, tmp_path):
     """Patch everything aggregate_data touches; returns (run, recorded)."""
     recorded = {"record": [], "snapshot": 0}
+    monkeypatch.setattr(cache, "_CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(aggregator, "_portwatch_stored", {})
 
     def run(providers=None, *, last=None, register=None, news=None, tasks=None, daily=None,
             sector_tasks=None, history=None):
@@ -108,6 +110,8 @@ def harness(monkeypatch):
             return True
 
         monkeypatch.setattr(database, "save_dashboard_snapshot", _save)
+        monkeypatch.setattr(database, "load_source_copy", lambda name: None)
+        monkeypatch.setattr(database, "save_source_copy", lambda name, payload: None)
         monkeypatch.setattr(cache, "set_cached_dashboard", lambda data: None)
         monkeypatch.setattr(cache, "get_cached", lambda key, ttl=3600: None)
         monkeypatch.setattr(cache, "set_cached", lambda key, data: None)
@@ -463,7 +467,7 @@ def test_second_cycle_in_an_hour_opens_no_database_connection(harness, monkeypat
     has read and written, a later cycle (even with a category down) never connects."""
     real = {name: getattr(database, name) for name in (
         "get_last_category_score", "get_daily_category_scores",
-        "record_daily_scores", "save_dashboard_snapshot")}
+        "record_daily_scores", "save_dashboard_snapshot", "load_source_copy", "save_source_copy")}
     run, _ = harness
     providers = [_Provider(c, error="down" if c == "energy" else None) for c in CATEGORY_WEIGHTS]
     run(providers)                                   # sets every non-database mock

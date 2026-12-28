@@ -29,12 +29,17 @@ CREDIT = "Sources: UN Global Platform; IMF PortWatch"
 _KEY = "chokepoint_flow"
 _DISPLAY = {"RedSea": "Red Sea"}
 # Enough lead-in for the 7-day window plus a few missing days.
-_CURRENT_LOOKBACK_DAYS = 60
 _WINDOW_PADDING_DAYS = 14
 
 
 def _today() -> date:
     return datetime.now(timezone.utc).date()
+
+
+def _window_start(today: date, days: int) -> date:
+    """First transit day needed to score the last ``days`` days."""
+    return today - timedelta(days=days + config.PUBLICATION_LAG_DAYS[_KEY]
+                             + portwatch.RECENT_DAYS + _WINDOW_PADDING_DAYS)
 
 
 def _pct(ratio: float) -> str:
@@ -66,7 +71,8 @@ class ChokepointsProvider(BaseProvider):
 
     def fetch_current(self) -> tuple[float, dict]:
         today = _today()
-        ratios, scores = self._ratios_and_scores(today - timedelta(days=_CURRENT_LOOKBACK_DAYS))
+        # The dashboard history's window, so one download serves both.
+        ratios, scores = self._ratios_and_scores(_window_start(today, config.HISTORY_DAYS))
         latest = scores.index[-1]
         row = ratios.loc[latest]
         as_of = latest.date()
@@ -112,8 +118,7 @@ class ChokepointsProvider(BaseProvider):
     def fetch_history(self, days: int) -> pd.Series:
         today = _today()
         lag = config.PUBLICATION_LAG_DAYS[_KEY]
-        _, scores = self._ratios_and_scores(
-            today - timedelta(days=days + lag + portwatch.RECENT_DAYS + _WINDOW_PADDING_DAYS))
+        _, scores = self._ratios_and_scores(_window_start(today, days))
         scores = scores.copy()
         scores.index = scores.index + pd.Timedelta(days=lag)
         return scores[scores.index > pd.Timestamp(today - timedelta(days=days))]

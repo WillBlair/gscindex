@@ -24,6 +24,7 @@ This is the main entry point for data. It:
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import threading
@@ -40,7 +41,7 @@ from config import (
     DISRUPTION_SCORE_THRESHOLD,
     HISTORY_DAYS,
 )
-from data import database, long_history
+from data import database, long_history, portwatch
 from data.ports_data import MAJOR_PORTS
 
 from data.providers.chokepoints import ChokepointsProvider
@@ -341,6 +342,41 @@ def _once_per_hour(key: str, load, keep=lambda value: True):
     return value
 
 
+# PortWatch refuses requests for hours at a time and Render wipes the disk on every deploy, so its
+# last good data is also kept in the database.
+_PORTWATCH_COPY = "portwatch"
+_portwatch_stored: dict[str, int] = {}      # cache key -> saved_at of the copy last written
+
+
+def _restore_portwatch() -> None:
+    """Empty disk (a new deploy): start from the database copy, read at most once an hour."""
+    try:
+        if portwatch.has_saved_daily():
+            return
+        copies = _once_per_hour("portwatch_restore", lambda: database.load_source_copy(_PORTWATCH_COPY))
+        restored = portwatch.restore_saved(copies)
+        if restored:
+            logger.info("PortWatch data restored from the database: %s", ", ".join(restored))
+    except Exception as exc:
+        logger.warning("PortWatch copy not restored: %s", exc)
+
+
+def _store_portwatch() -> None:
+    """Copy PortWatch data to the database in the hour's first cycle, if it was downloaded since."""
+    def store() -> None:
+        global _portwatch_stored
+        copies = portwatch.export_saved()
+        stamps = {key: copy["saved_at"] for key, copy in copies.items()}
+        if portwatch.has_saved_daily() and stamps != _portwatch_stored:
+            database.save_source_copy(_PORTWATCH_COPY, json.dumps(copies))
+            _portwatch_stored = stamps
+
+    try:
+        _once_per_hour("portwatch_store", store)
+    except Exception as exc:
+        logger.warning("PortWatch copy not stored: %s", exc)
+
+
 def _refresh_long_history() -> None:
     """Load the long history once per UTC clock hour's first cycle (itself once a day)."""
     try:
@@ -610,6 +646,8 @@ def aggregate_data(status_callback=None) -> dict:
         periods=HISTORY_DAYS,
         freq="D",
     )
+
+    _restore_portwatch()        # before the providers ask for it
 
     executor = _FETCH_TASKS
     try:
@@ -888,4 +926,5 @@ def aggregate_data(status_callback=None) -> dict:
     except Exception as e:
         logger.warning("Failed to persist dashboard state: %s", e)
 
+    _store_portwatch()
     return result

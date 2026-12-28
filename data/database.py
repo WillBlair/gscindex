@@ -10,6 +10,7 @@ Tables:
                             (the real measurement history behind trend charts)
     disruption_events     — the Claude disruption register (data/register.py)
     gauge_readings        — daily river gauge values stored for later study (Kaub, never scored)
+    source_copies         — last good download of a source that often refuses requests (PortWatch)
 """
 
 import math
@@ -172,6 +173,13 @@ def init_db():
                         PRIMARY KEY (date, gauge)
                     )
                 """)
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS source_copies (
+                        name VARCHAR(64) PRIMARY KEY,
+                        payload TEXT NOT NULL,
+                        updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
                 cursor.execute(
                     "ALTER TABLE subscribers ADD COLUMN IF NOT EXISTS unsubscribed_at "
                     "TIMESTAMP WITH TIME ZONE"
@@ -248,6 +256,13 @@ def init_db():
                         gauge TEXT NOT NULL,
                         value REAL NOT NULL,
                         PRIMARY KEY (date, gauge)
+                    )
+                """)
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS source_copies (
+                        name TEXT PRIMARY KEY,
+                        payload TEXT NOT NULL,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """)
                 columns = {row[1] for row in cursor.execute("PRAGMA table_info(subscribers)")}
@@ -618,6 +633,43 @@ def load_dashboard_snapshot() -> dict | None:
     except Exception as e:
         logger.warning("Failed to load dashboard snapshot: %s", e)
         return None
+    finally:
+        conn.close()
+
+
+def save_source_copy(name: str, payload_json: str) -> None:
+    """Insert or replace the stored copy of one source's data. A failed write raises.
+
+    Render's disk is wiped on every deploy; the copy lets a new instance start from the last
+    good download. Callers limit it to the first cycle of a clock hour (Neon compute).
+    """
+    conn = get_connection()
+    if not conn:
+        return
+    ph = "%s" if get_db_type() == "postgres" else "?"
+    try:
+        with conn:
+            conn.cursor().execute(
+                f"INSERT INTO source_copies (name, payload, updated_at) VALUES ({ph}, {ph}, CURRENT_TIMESTAMP) "
+                "ON CONFLICT (name) DO UPDATE SET payload = EXCLUDED.payload, updated_at = EXCLUDED.updated_at",
+                (name, payload_json))
+    finally:
+        conn.close()
+
+
+def load_source_copy(name: str) -> dict | None:
+    """The stored copy of one source's data, or None when there is none. A failed read raises."""
+    import json
+
+    conn = get_connection()
+    if not conn:
+        return None
+    ph = "%s" if get_db_type() == "postgres" else "?"
+    try:
+        cursor = conn.cursor()
+        cursor.execute(f"SELECT payload FROM source_copies WHERE name = {ph}", (name,))
+        row = cursor.fetchone()
+        return json.loads(row[0]) if row else None
     finally:
         conn.close()
 

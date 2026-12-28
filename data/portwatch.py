@@ -10,10 +10,16 @@ For each chokepoint we compare the average daily transits over the latest
 2022 and 2023, before the Red Sea attacks rerouted shipping. PortWatch
 publishes with a lag of a few days, so the result carries its own as-of
 date.
+
+The service has a per-minute quota that other clients can use up, so any request may be
+refused (error 429). Good data is saved and topped up with the newest days; after a failure
+the saved copy is served and PortWatch is left alone for a while. The aggregator also keeps the
+saved copies in the database (``export_saved`` / ``restore_saved``), because a deploy wipes the disk.
 """
 from __future__ import annotations
 
 import logging
+import time
 from datetime import date, timedelta
 
 import numpy as np
@@ -21,7 +27,7 @@ import pandas as pd
 import requests
 
 import config
-from data.cache import get_cached, set_cached
+from data.cache import get_cache_age_seconds, get_cached, set_cached
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +62,13 @@ CORRIDORS = ["Malacca", "Taiwan", "Gibraltar", "Hormuz", "Dover", "RedSea", "Bos
 RATIO_COLUMNS = CORRIDORS + ["BabM", "Suez", "Cape"]
 _DAILY_KEY = "portwatch_daily_v1"
 _DAILY_TTL = 6 * 3600
+# How long a saved daily copy stays usable when it cannot be refreshed. The category still ages
+# the data by its own as-of date, so an old copy is flagged stale and then dropped as usual.
+_DAILY_SAVED_TTL = config.FRESHNESS["chokepoint_flow"][1] * 86400
+_FAILED_KEY = "portwatch_failed_v1"
+# The traffic pane's 2022-2023 baseline never gets new days; one copy per calendar month.
+_BASELINE_KEY = "portwatch_baseline_v1"
+_BASELINE_TTL = 30 * 86400
 _PAGE_SIZE = 1000
 _MAX_PAGES = 200
 
@@ -85,6 +98,51 @@ def _query(where: str, fields: str, order: str | None = None, count: int = 2000,
     if "error" in body:
         raise RuntimeError(f"PortWatch error: {body['error']}")
     return [f["attributes"] for f in body.get("features", [])]
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _recently_failed() -> bool:
+    return get_cached(_FAILED_KEY, ttl=config.PORTWATCH_FAILURE_RETRY_SECONDS) is not None
+
+
+def _mark_failed(exc: Exception) -> None:
+    """Record a failure on disk; a failed write is logged, never raised."""
+    try:
+        set_cached(_FAILED_KEY, {"error": f"{type(exc).__name__}: {exc}"[:300]})
+    except Exception as write_exc:
+        logger.warning("PortWatch failure marker not written: %s", write_exc)
+
+
+def export_saved() -> dict:
+    """The saved copies on disk as ``{cache key: {"saved_at": epoch seconds, "data": ...}}``."""
+    out = {}
+    for key, ttl in ((_DAILY_KEY, _DAILY_SAVED_TTL), (_CACHE_KEY, _STALE_TTL)):
+        data, age = get_cached(key, ttl=ttl), get_cache_age_seconds(key)
+        if data and age is not None:
+            out[key] = {"saved_at": round(time.time() - age), "data": data}
+    return out
+
+
+def has_saved_daily() -> bool:
+    return get_cached(_DAILY_KEY, ttl=_DAILY_SAVED_TTL) is not None
+
+
+def restore_saved(copies: dict | None) -> list[str]:
+    """Put exported copies back on disk where there is none, at their real age; returns the keys."""
+    restored = []
+    for key, ttl in ((_DAILY_KEY, _DAILY_SAVED_TTL), (_CACHE_KEY, _STALE_TTL)):
+        copy = copies.get(key) if isinstance(copies, dict) else None
+        if not isinstance(copy, dict) or not isinstance(copy.get("data"), dict):
+            continue
+        saved_at = copy.get("saved_at")
+        if not isinstance(saved_at, (int, float)) or get_cached(key, ttl=ttl) is not None:
+            continue
+        set_cached(key, copy["data"], age_seconds=max(0.0, time.time() - saved_at))
+        restored.append(key)
+    return restored
 
 
 def _ids_clause() -> str:
@@ -130,11 +188,32 @@ def compute_traffic(recent_rows: list[dict], baseline_rows: list[dict], as_of: d
     }
 
 
+def _baseline_rows(month: int) -> list[dict]:
+    """Daily rows for ``month`` in the baseline years, saved once every chokepoint is present."""
+    key = f"{_BASELINE_KEY}_{month:02d}"
+    cached = get_cached(key, ttl=_BASELINE_TTL)
+    if cached:
+        return cached
+    windows = [_month_window(y, month) for y in BASELINE_YEARS]
+    period = " OR ".join(f"(date >= DATE '{a}' AND date <= DATE '{b}')" for a, b in windows)
+    rows = _query(f"{_ids_clause()} AND ({period})", "date,portid,n_total")
+    if {pid for pid, _ in CHOKEPOINTS} <= {row.get("portid") for row in rows}:
+        set_cached(key, rows)
+    return rows
+
+
 def fetch_chokepoint_traffic() -> dict | None:
-    """Return chokepoint traffic vs normal, or None when unavailable."""
+    """Return chokepoint traffic vs normal, or None when unavailable.
+
+    When PortWatch fails, a saved copy up to ``_STALE_TTL`` old is served, and no new request is
+    made for ``PORTWATCH_FAILURE_RETRY_SECONDS``. With no saved copy every call tries again.
+    """
     cached = get_cached(_CACHE_KEY, ttl=_CACHE_TTL)
     if cached:
         return cached
+    saved = get_cached(_CACHE_KEY, ttl=_STALE_TTL)
+    if saved and _recently_failed():
+        return saved
     try:
         latest_rows = _query(_ids_clause(), "date", order="date DESC", count=1)
         if not latest_rows:
@@ -145,15 +224,13 @@ def fetch_chokepoint_traffic() -> dict | None:
             f"{_ids_clause()} AND date >= DATE '{start}' AND date <= DATE '{as_of}'",
             "date,portid,n_total",
         )
-        windows = [_month_window(y, as_of.month) for y in BASELINE_YEARS]
-        period = " OR ".join(f"(date >= DATE '{a}' AND date <= DATE '{b}')" for a, b in windows)
-        baseline_rows = _query(f"{_ids_clause()} AND ({period})", "date,portid,n_total")
-        result = compute_traffic(recent_rows, baseline_rows, as_of)
+        result = compute_traffic(recent_rows, _baseline_rows(as_of.month), as_of)
         if not result["chokepoints"]:
             raise RuntimeError("PortWatch rows did not match any chokepoint")
     except Exception as exc:
         logger.warning("PortWatch chokepoint fetch failed: %s", exc)
-        return get_cached(_CACHE_KEY, ttl=_STALE_TTL)
+        _mark_failed(exc)
+        return saved
     set_cached(_CACHE_KEY, result)
     return result
 
@@ -175,19 +252,28 @@ def _daily_frame(rows: list[dict]) -> pd.DataFrame:
     return df.dropna(subset=["date"]).reset_index(drop=True)
 
 
-def fetch_chokepoint_daily(start: date) -> pd.DataFrame:
-    """Daily transits for every scored corridor from ``start``: date, portid, n_total, capacity.
+def _saved_daily(start: date, ttl: int) -> tuple[date, float, pd.DataFrame] | None:
+    """(first day, time of the last full download, frame) of a saved copy that covers ``start``."""
+    cached = get_cached(_DAILY_KEY, ttl=ttl)
+    if not isinstance(cached, dict) or not cached.get("rows"):
+        return None
+    try:
+        saved_start = date.fromisoformat(cached["start"])
+        full_at = float(cached.get("full_at") or 0)
+        frame = _daily_frame(cached["rows"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (saved_start, full_at, frame) if saved_start <= start and not frame.empty else None
 
-    Pages the ArcGIS layer; an empty result is returned as an empty frame, and the
-    caller decides what that means. Network errors propagate.
-    """
-    cached = get_cached(_DAILY_KEY, ttl=_DAILY_TTL)
-    if isinstance(cached, dict) and cached.get("rows"):
-        try:
-            if date.fromisoformat(cached["start"]) <= start:
-                return _daily_frame(cached["rows"])
-        except (KeyError, TypeError, ValueError):
-            pass
+
+def _save_daily(start: date, full_at: float, df: pd.DataFrame) -> None:
+    records = df.assign(date=df["date"].dt.strftime("%Y-%m-%d"))
+    records = records.astype(object).where(records.notna(), None).to_dict("records")
+    set_cached(_DAILY_KEY, {"start": start.isoformat(), "full_at": full_at, "rows": records})
+
+
+def _download_daily(start: date) -> pd.DataFrame:
+    """Every row from ``start`` on, paging the ArcGIS layer until it returns an empty page."""
     ids = ",".join(f"'{pid}'" for pid in PORTIDS.values())
     where = f"portid IN ({ids}) AND date >= DATE '{start}'"
     rows: list[dict] = []
@@ -199,12 +285,73 @@ def fetch_chokepoint_daily(start: date) -> pd.DataFrame:
         rows.extend(page)
     else:
         raise RuntimeError("PortWatch paging did not finish")
-    df = _daily_frame(rows)
-    if not df.empty:
-        records = df.assign(date=df["date"].dt.strftime("%Y-%m-%d"))
-        records = records.astype(object).where(records.notna(), None).to_dict("records")
-        set_cached(_DAILY_KEY, {"start": start.isoformat(), "rows": records})
-    return df
+    return _daily_frame(rows)
+
+
+def _refresh_from(saved: pd.DataFrame, saved_start: date) -> date:
+    """First day to ask for: the overlap before the corridor that is furthest behind.
+
+    A corridor missing from the saved copy needs the whole window again.
+    """
+    last = saved.dropna(subset=["n_total"]).groupby("portid")["date"].max()
+    last = last.reindex(list(PORTIDS.values()))
+    if last.isna().any():
+        return saved_start
+    return max(saved_start, last.min().date() - timedelta(days=config.PORTWATCH_OVERLAP_DAYS))
+
+
+def _merge_daily(saved: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
+    """Saved rows topped up with new ones; a new row replaces the saved one for that day."""
+    merged = pd.concat([saved, new], ignore_index=True)
+    merged = merged.drop_duplicates(["date", "portid"], keep="last")
+    return merged.sort_values(["date", "portid"]).reset_index(drop=True)
+
+
+def fetch_chokepoint_daily(start: date) -> pd.DataFrame:
+    """Daily transits for every scored corridor from ``start``: date, portid, n_total, capacity.
+
+    A saved copy that covers ``start`` is reused for ``_DAILY_TTL``, then topped up with the
+    newest days, or once a day with the whole window for revisions of older days (days before
+    ``start`` are let go, so the copy does not grow). If that fails, the saved copy is served and PortWatch is not asked again
+    for ``PORTWATCH_FAILURE_RETRY_SECONDS``.
+
+    Without a usable saved copy the whole window is downloaded: errors propagate, and an empty
+    result is returned as an empty frame for the caller to judge.
+    """
+    fresh = _saved_daily(start, _DAILY_TTL)
+    if fresh is not None:
+        return fresh[2]
+
+    saved = _saved_daily(start, _DAILY_SAVED_TTL)
+    if saved is None:
+        try:
+            df = _download_daily(start)
+        except Exception as exc:
+            _mark_failed(exc)
+            raise
+        if not df.empty:
+            _save_daily(start, _now(), df)
+        return df
+
+    saved_start, full_at, frame = saved
+    if _recently_failed():
+        return frame
+    since = _refresh_from(frame, saved_start)
+    if _now() - full_at >= config.PORTWATCH_FULL_REFRESH_SECONDS:
+        since = start
+    try:
+        new = _download_daily(since).dropna(subset=["n_total"])
+        if new.empty:
+            raise RuntimeError("PortWatch returned no usable rows")
+    except Exception as exc:
+        logger.warning("PortWatch daily refresh failed, using the saved copy (data to %s): %s",
+                       frame["date"].max().date(), exc)
+        _mark_failed(exc)
+        return frame
+    merged = _merge_daily(frame, new)
+    merged = merged[merged["date"] >= pd.Timestamp(start)].reset_index(drop=True)
+    _save_daily(start, _now() if since <= start else full_at, merged)
+    return merged
 
 
 def corridor_ratios(daily: pd.DataFrame, baseline: dict) -> pd.DataFrame:
