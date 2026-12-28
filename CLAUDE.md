@@ -10,7 +10,7 @@ Real-time supply chain health dashboard built with Python/Dash. Scores 8 global 
 - **Visualizations:** Plotly; Pillow draws the `/og.png` share card
 - **Data:** Pandas, NumPy, openpyxl (reads the TPU workbook)
 - **Production server:** Gunicorn (1 worker, 4 gthreads, 120s timeout)
-- **Databases:** PostgreSQL (prod via Neon) / SQLite (dev fallback). Subscribers, daily score history, latest dashboard snapshot, newsletter send log, disruption register, river gauge readings
+- **Databases:** PostgreSQL (prod via Neon) / SQLite (dev fallback). Subscribers, daily score history, latest dashboard snapshot, newsletter send log, disruption register, river gauge readings, last good PortWatch data
 - **Data sources (all free):** FRED, NY Fed GSCPI CSV, IMF PortWatch (ArcGIS), U.S. Treasury Fiscal Data (DTS), Caldara-Iacoviello GPR (.dta) and TPU (.xlsx) files, USDA AgTransport Socrata (STB rail), GDACS, USGS water services, PEGELONLINE (Kaub, stored only), Open-Meteo (map weather), yfinance, Bank of Japan Time-Series Data Search API (Semis; no key, terms below)
 - **AI:** Anthropic API (Claude, default model `claude-sonnet-5-5`). Display only: no category score depends on it
 - **Sentiment:** none. VADER and `vaderSentiment` were removed in methodology v2
@@ -427,8 +427,10 @@ reconstruct_dashboard_state(data)    # Rebuilds Pandas types from JSON
 | RSS article snapshot | `rss_articles_bounded_v1` | 5 min |
 | FRED series | `fred_<ID>_<days>d` / `fred_full_<ID>_v1` | 1 hour |
 | NY Fed GSCPI | `nyfed_gscpi_monthly_v3` | 6 hours (stale copy reused up to 60 days if the download fails; a file that downloads but cannot be read raises instead) |
-| PortWatch daily chokepoints | `portwatch_daily_v1` | 6 hours |
+| PortWatch daily chokepoints | `portwatch_daily_v1` | 6 hours, then topped up with the newest days plus `PORTWATCH_OVERLAP_DAYS` (14), or the whole window once every `PORTWATCH_FULL_REFRESH_SECONDS` (24 h) for revisions of older days. If that fails the saved copy is served, up to 42 days old, and aged by its own as-of date |
 | PortWatch traffic pane | `portwatch_chokepoints_v1` | 6 hours (stale copy up to 3 days) |
+| PortWatch pane baseline | `portwatch_baseline_v1_<month>` | 30 days |
+| PortWatch failure marker | `portwatch_failed_v1` | after a failure no request for `PORTWATCH_FAILURE_RETRY_SECONDS` (30 min) where a saved copy can be served; without one every cycle tries again. Its per-minute quota (error 429) can be used up by other clients |
 | DTS customs deposits | `dts_customs_v1` | 12 hours |
 | TPU workbook | `tpu_v1` | 12 hours |
 | GPR daily / monthly | `gpr_daily_v1` / `gpr_monthly_v1` | 12 hours |
@@ -651,6 +653,7 @@ Tables:
 - `newsletter_stories` (send_date, position, headline, summary, source, url). The stories each daily email carried. A retried run reuses the day's stories (the first save for a date wins), and the last `NEWSLETTER_MEMORY_DAYS` days keep an article from being sent twice
 - `disruption_events` (id, title, region, corridors, severity, trade_share_pct, trade_share_basis, opened, updated, closed, evidence, rationale). The Claude register
 - `gauge_readings` (date, gauge, value). Kaub (Rhine) levels collected for later study
+- `source_copies` (name, payload, updated_at). Last good PortWatch data (`portwatch` row: daily rows and traffic pane, with the time they were downloaded), so a deploy during a PortWatch outage starts from real data. Written by `aggregator._store_portwatch` in the hour's first cycle if there was a new download; read by `_restore_portwatch` only when the disk has no copy, and put back at its real age
 
 ### History rebuild
 

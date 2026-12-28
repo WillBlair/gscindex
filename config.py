@@ -592,6 +592,15 @@ BOJ_COMMERCIAL_NOTE: str = (
 BOJ_CACHE_SECONDS: int = 24 * 3600
 BOJ_FAILURE_RETRY_SECONDS: int = 6 * 3600
 
+# IMF PortWatch access (data/portwatch.py). Its per-minute quota can be used up by other clients,
+# so any request may be refused. A refresh only asks for the days since the saved copy plus
+# PORTWATCH_OVERLAP_DAYS; the whole window is read again every PORTWATCH_FULL_REFRESH_SECONDS, for
+# revisions of older days. After a failure the saved copy is served without another request for
+# PORTWATCH_FAILURE_RETRY_SECONDS.
+PORTWATCH_OVERLAP_DAYS: int = 14
+PORTWATCH_FULL_REFRESH_SECONDS: int = 24 * 3600
+PORTWATCH_FAILURE_RETRY_SECONDS: int = 30 * 60
+
 # Runtime FRED window for the Fed G.17 capacity utilization series: the latest month, the
 # history tail and the publication lag, never the full history.
 SEMIS_FRED_LOOKBACK_DAYS = 3 * 365
