@@ -343,6 +343,8 @@ def _run_aggregate(monkeypatch, register_result):
     monkeypatch.setattr(database, "record_daily_scores",
                         lambda composite, scores: recorded.update(composite=composite, scores=scores))
     monkeypatch.setattr(database, "save_dashboard_snapshot", lambda payload: True)
+    monkeypatch.setattr(database, "load_source_copy", lambda name: None)
+    monkeypatch.setattr(database, "save_source_copy", lambda name, payload: None)
     monkeypatch.setattr(cache, "set_cached_dashboard", lambda data: None)
     # Keep the run off the real disk cache and status file.
     monkeypatch.setattr(cache, "get_cached", lambda key, ttl=3600: None)
