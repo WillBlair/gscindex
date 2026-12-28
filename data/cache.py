@@ -44,14 +44,16 @@ def _get_cache_path(key: str, ext: str = ".json") -> Path:
     return _CACHE_DIR / f"{key}{ext}"
 
 
-def _write_text_atomic(path: Path, content: str) -> None:
-    """Atomically write text file to avoid torn writes."""
+def _write_text_atomic(path: Path, content: str, mtime: float | None = None) -> None:
+    """Atomically write text file to avoid torn writes. ``mtime`` backdates the file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as tmp:
         tmp.write(content)
         tmp.flush()
         os.fsync(tmp.fileno())
         temp_name = tmp.name
+    if mtime is not None:
+        os.utime(temp_name, (mtime, mtime))
     os.replace(temp_name, path)
 
 
@@ -94,7 +96,7 @@ def get_cache_age_seconds(key: str, ext: str = ".json") -> float | None:
     return time.time() - path.stat().st_mtime
 
 
-def set_cached(key: str, data: dict | list) -> None:
+def set_cached(key: str, data: dict | list, age_seconds: float = 0.0) -> None:
     """Write data to the cache.
 
     Parameters
@@ -103,9 +105,12 @@ def set_cached(key: str, data: dict | list) -> None:
         Cache key.
     data : dict | list
         JSON-serializable data to store.
+    age_seconds : float
+        How old the data already is (a copy restored from elsewhere), counted by every TTL.
     """
     path = _get_cache_path(key, ext=".json")
-    _write_text_atomic(path, json.dumps(data, default=str))
+    mtime = time.time() - age_seconds if age_seconds > 0 else None
+    _write_text_atomic(path, json.dumps(data, default=str), mtime)
 
 
 
